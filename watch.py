@@ -60,14 +60,16 @@ def _city_id(name: Optional[str]) -> Optional[int]:
     name = name.strip()
     if name.isdigit():
         return int(name)
-    for cid, cname in oc.CITIES.items():
+    for cid, cname in oc.cities().items():
         if name.lower() in cname.lower():
             return cid
-    raise SystemExit(f"Unknown city '{name}'. Valid: {', '.join(oc.CITIES.values())}")
+    raise SystemExit(f"Unknown city '{name}'. Valid: {', '.join(oc.cities().values())}")
 
 
 async def find_hits(args: argparse.Namespace) -> List[Dict[str, Any]]:
     eff_query = args.query_ar or args.query
+    if args.city:
+        await oc.load_taxonomy()
     # Fetch by RELEVANCE (not cheapest): a server-side cheapest sort only returns
     # OpenSooq's globally-cheapest junk/decoys and never reaches the real product.
     raw = await oc.search_multi_page(
@@ -121,7 +123,8 @@ def main() -> int:
     p = argparse.ArgumentParser(description="Alert on OpenSooq listings below a target price.")
     p.add_argument("--query", required=True, help="English search term, e.g. 'iphone 15 pro'.")
     p.add_argument("--query-ar", default=None, help="Arabic term (better recall).")
-    p.add_argument("--max-price", required=True, type=float, help="Alert when price <= this (KWD).")
+    p.add_argument("--max-price", required=True, type=float, help="Alert when price <= this (in the selected country's currency).")
+    p.add_argument("--country", default=None, help="Country code, e.g. jo or sa (default: OPENSOOQ_COUNTRY or kw).")
     p.add_argument("--city", default=None, help="Optional city name/id to scope to.")
     p.add_argument("--verified-only", action="store_true", help="Only verified sellers.")
     p.add_argument("--shops-only", action="store_true", help="Only professional 'shop' sellers.")
@@ -130,8 +133,15 @@ def main() -> int:
     p.add_argument("--log", default=None, help="Alerts log file (default: watch-<query>.log).")
     p.add_argument("--webhook", default=None, help="Optional webhook URL (Discord/Slack/Telegram).")
     args = p.parse_args()
+    with oc.use_country(args.country):
+        return _run(args)
+
+
+def _run(args: argparse.Namespace) -> int:
 
     base = _slug(args.query)
+    if oc.country() != "kw":  # ids differ per site, keep state apart
+        base = f"{oc.country()}-{base}"
     state_path = Path(args.state) if args.state else HERE / f"watch-{base}.json"
     log_path = Path(args.log) if args.log else HERE / f"watch-{base}.log"
 
@@ -147,7 +157,7 @@ def main() -> int:
 
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
     if new_hits:
-        print(f"[{now}] {len(new_hits)} NEW '{args.query}' listing(s) <= {args.max_price:.0f} KWD:")
+        print(f"[{now}] {len(new_hits)} NEW '{args.query}' listing(s) <= {args.max_price:.0f} {oc.currency()}:")
         with log_path.open("a", encoding="utf-8") as logf:
             for h in new_hits:
                 line = _format_hit(h)
@@ -156,7 +166,7 @@ def main() -> int:
         if args.webhook:
             asyncio.run(post_webhook(args.webhook, args.query, new_hits))
     else:
-        print(f"[{now}] no new '{args.query}' listings <= {args.max_price:.0f} KWD "
+        print(f"[{now}] no new '{args.query}' listings <= {args.max_price:.0f} {oc.currency()} "
               f"({len(hits)} match the price, all already seen).")
 
     # Persist the full set of currently-matching ids so we don't re-alert.

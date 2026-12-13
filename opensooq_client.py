@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OpenSooq (Kuwait) API client.
+OpenSooq API client (country chosen per request, see use_country()).
 
 Pure, dependency-light client for OpenSooq's private `serp/search/v2` endpoint
 and related routes. Contains NO MCP/Pydantic imports so it can be unit-tested on
@@ -11,7 +11,7 @@ OpenSooq publishes no official API, so this replicates the browser handshake:
   1. Register an anonymous device (`/api/register-device`) -> (deviceUUID, t, k).
   2. Mint a short-lived HS256 JWT whose signing key is *derived* from `k` via a
      two-stage HMAC-SHA256 chain (the scheme the web bundle uses).
-  3. Send the cookie + header set the SERP endpoint expects (Kuwait/KWD/desktop).
+  3. Send the cookie + header set the SERP endpoint expects (country/currency/desktop).
   4. POST queries and normalize the raw payload into a stable schema.
 
 Faithful port of `backend-worker/src/services/opensooq.ts`. Read-only.
@@ -24,13 +24,16 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import random
 import re
 import statistics
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import quote
 
 import httpx
@@ -39,9 +42,6 @@ import httpx
 # Constants
 # ---------------------------------------------------------------------------
 
-BASE_URL = "https://kw.opensooq.com"
-REGISTER_URL = f"{BASE_URL}/api/register-device?abBucket=6"
-SEARCH_URL = f"{BASE_URL}/api/serp/search/v2?abBucket=6&Action_screen_name=search"
 IMAGE_HOST = "https://opensooq-images.os-cdn.com"
 IMAGE_CDN = f"{IMAGE_HOST}/previews/640x480"
 IMAGE_SIZE = "640x480"
@@ -52,8 +52,15 @@ USER_AGENT = (
 )
 RELEASE_VERSION = "9.4.02"
 PLATFORM = "desktop"
-COUNTRY = "kw"
-CURRENCY = "KWD"
+
+# Countries with their own OpenSooq site: country code -> currency. Other
+# subdomains redirect to the Jordan site, so they are not accepted.
+COUNTRIES: Dict[str, str] = {
+    "ae": "AED", "bh": "BHD", "dz": "DZD", "eg": "EGP", "iq": "IQD", "jo": "JOD",
+    "kw": "KWD", "lb": "USD", "ly": "LYD", "ma": "MAD", "mr": "MRO", "om": "OMR",
+    "ps": "ILS", "qa": "QAR", "sa": "SAR", "sd": "SDG", "sy": "SYP", "tn": "TND",
+    "tr": "TRY", "ye": "YER",
+}
 
 REQUEST_TIMEOUT_S = 10.0
 JWT_TTL_S = 300
@@ -67,28 +74,58 @@ SORT_CODES: Dict[str, str] = {
     "priciest": "price+",   # price descending
 }
 
-# Top-level category taxonomy (cat1) for the Kuwait site, verified from the
-# `filters.cat_ids.values` payload. id -> {en, ar, url_name}.
-CATEGORIES: Dict[int, Dict[str, str]] = {
-    1749: {"en": "Autos", "ar": "سيارات ومركبات", "url": "cars"},
-    5521: {"en": "Mobile - Tablet", "ar": "موبايل - تابلت", "url": "mobile-phones-tablets"},
-    1873: {"en": "Gaming & Toys", "ar": "ألعاب وألعاب الفيديو", "url": "gaming-consoles"},
-    13737: {"en": "Computers & Laptops", "ar": "لابتوب وكمبيوتر", "url": "computers-and-laptops"},
-    1861: {"en": "Electronics & Appliances", "ar": "أجهزة الكترونية وأجهزة منزلية", "url": "electronics-appliances"},
-    7681: {"en": "Property For Sale", "ar": "عقارات للبيع", "url": "property/property-for-sale"},
-    7999: {"en": "Property For Rent", "ar": "عقارات للايجار", "url": "property/property-for-rent"},
-    1911: {"en": "Home & Garden", "ar": "أثاث - ديكور", "url": "home-garden"},
-}
+# ---------------------------------------------------------------------------
+# Country selection
+#
+# Each country is its own site with its own device registration, category ids
+# and city ids. The country is held in a context variable, so concurrent
+# requests for different countries do not affect each other.
+# ---------------------------------------------------------------------------
 
-# Cities (governorates) verified from `filters.city_ids.values`. id -> name.
-CITIES: Dict[int, str] = {
-    49: "Al Ahmadi",
-    46: "Al Jahra",
-    47: "Farwaniya",
-    48: "Hawally",
-    50: "Kuwait City",
-    129: "Mubarak Al-Kabeer",
-}
+def normalize_country(code: str) -> str:
+    cc = code.strip().lower()
+    if cc not in COUNTRIES:
+        raise ValueError(f"Unknown country '{code}'. Valid codes: {', '.join(COUNTRIES)}.")
+    return cc
+
+
+DEFAULT_COUNTRY = normalize_country(os.environ.get("OPENSOOQ_COUNTRY") or "kw")
+_country: ContextVar[str] = ContextVar("opensooq_country", default=DEFAULT_COUNTRY)
+
+_categories: Dict[str, Dict[int, Dict[str, str]]] = {}  # country -> id -> {en, ar, url}
+_cities: Dict[str, Dict[int, str]] = {}  # country -> id -> name
+
+
+@contextmanager
+def use_country(code: Optional[str]) -> Iterator[str]:
+    """Run the enclosed calls against one country's site (None = the default)."""
+    token = _country.set(normalize_country(code) if code else DEFAULT_COUNTRY)
+    try:
+        yield _country.get()
+    finally:
+        _country.reset(token)
+
+
+def country() -> str:
+    return _country.get()
+
+
+def currency() -> str:
+    return COUNTRIES[country()]
+
+
+def base_url() -> str:
+    return f"https://{country()}.opensooq.com"
+
+
+def categories() -> Dict[int, Dict[str, str]]:
+    """Top-level categories of the current country (empty until load_taxonomy)."""
+    return _categories.get(country(), {})
+
+
+def cities() -> Dict[int, str]:
+    """Cities of the current country (empty until load_taxonomy)."""
+    return _cities.get(country(), {})
 
 
 class OpenSooqError(RuntimeError):
@@ -112,8 +149,16 @@ class _Registration:
         return time.time() < self.expires_at
 
 
-_cached_reg: Optional[_Registration] = None
-_reg_lock = asyncio.Lock()
+_registrations: Dict[str, _Registration] = {}  # country -> registration
+_reg_locks: Dict[str, asyncio.Lock] = {}
+
+
+def reset_cache() -> None:
+    """Forget every registration and category/city list."""
+    _registrations.clear()
+    _reg_locks.clear()
+    _categories.clear()
+    _cities.clear()
 
 
 def _b64url(data: bytes) -> str:
@@ -163,8 +208,8 @@ def _build_cookie_header(reg: _Registration, session_id: str) -> str:
         f"auth_v2={auth_v2}",
         f"device_uuid={reg.device_uuid}",
         f"session={session}",
-        f"ecountry={COUNTRY}",
-        f"default_currency={CURRENCY}",
+        f"ecountry={country()}",
+        f"default_currency={currency()}",
         f"source={PLATFORM}",
         "NEXT_LOCALE=en",
         "userABBucket=6",
@@ -174,10 +219,10 @@ def _build_cookie_header(reg: _Registration, session_id: str) -> str:
 async def _register_device(client: httpx.AsyncClient) -> _Registration:
     device_uuid = str(uuid.uuid4())
     resp = await client.post(
-        REGISTER_URL,
+        f"{base_url()}/api/register-device?abBucket=6",
         headers={
             "content-type": "application/json",
-            "origin": BASE_URL,
+            "origin": base_url(),
             "user-agent": USER_AGENT,
         },
         json={"platform": PLATFORM, "deviceUUID": device_uuid},
@@ -189,12 +234,13 @@ async def _register_device(client: httpx.AsyncClient) -> _Registration:
 
 
 async def _get_registration(client: httpx.AsyncClient, force: bool = False) -> _Registration:
-    global _cached_reg
-    async with _reg_lock:
-        if not force and _cached_reg is not None and _cached_reg.is_valid():
-            return _cached_reg
-        _cached_reg = await _register_device(client)
-        return _cached_reg
+    cc = country()
+    async with _reg_locks.setdefault(cc, asyncio.Lock()):
+        cached = _registrations.get(cc)
+        if not force and cached is not None and cached.is_valid():
+            return cached
+        _registrations[cc] = await _register_device(client)
+        return _registrations[cc]
 
 
 def _search_headers(reg: _Registration, jwt: str, session_id: str) -> Dict[str, str]:
@@ -204,10 +250,10 @@ def _search_headers(reg: _Registration, jwt: str, session_id: str) -> Dict[str, 
         "content-type": "application/json",
         "accept": "*/*",
         "accept-language": "en",
-        "origin": BASE_URL,
-        "referer": f"{BASE_URL}/en",
-        "country": COUNTRY,
-        "currency": CURRENCY,
+        "origin": base_url(),
+        "referer": f"{base_url()}/en",
+        "country": country(),
+        "currency": currency(),
         "x-domain-theme": "opensooq",
         "release-version": RELEASE_VERSION,
         "source": PLATFORM,
@@ -250,7 +296,7 @@ async def raw_search(
             jwt = _generate_jwt(reg)
             session_id = f"{uuid.uuid4().hex[:12]}-{uuid.uuid4().hex[:12]}-{uuid.uuid4()}"
             resp = await client.post(
-                SEARCH_URL,
+                f"{base_url()}/api/serp/search/v2?abBucket=6&Action_screen_name=search",
                 headers=_search_headers(reg, jwt, session_id),
                 json=body,
                 timeout=REQUEST_TIMEOUT_S,
@@ -263,6 +309,23 @@ async def raw_search(
     finally:
         if own_client:
             await client.aclose()
+
+
+async def load_taxonomy(*, client: Optional[httpx.AsyncClient] = None) -> None:
+    """Fetch the current country's categories and cities (once per country)."""
+    cc = country()
+    if cc in _categories:
+        return
+    filters = (await raw_search("", client=client)).get("filters") or {}
+    cats = (filters.get("cat_ids") or {}).get("values") or []
+    towns = (filters.get("city_ids") or {}).get("values") or []
+    if not cats or not towns:
+        raise OpenSooqError(f"{base_url()} returned no category or city list.")
+    _cities[cc] = {c["id"]: c["label_en"] for c in towns}
+    _categories[cc] = {
+        c["id"]: {"en": c["label_en"], "ar": c["label_ar"], "url": c["url_name"]}
+        for c in cats
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -399,7 +462,7 @@ def _extract_seller_profile(big: str) -> Optional[Dict[str, Any]]:
         "authorised_seller": o.get("authorisedSeller"),
         "verification_level": o.get("verificationLevel"),
         "profile_picture": o.get("profilePicture"),
-        "member_link": (BASE_URL + o["memberLink"]) if o.get("memberLink") else None,
+        "member_link": (base_url() + o["memberLink"]) if o.get("memberLink") else None,
     }
 
 
@@ -414,7 +477,7 @@ async def fetch_listing_page_details(
     """
     if not post_url:
         return {}
-    url = post_url if post_url.startswith("http") else f"{BASE_URL}{post_url}"
+    url = post_url if post_url.startswith("http") else f"{base_url()}{post_url}"
     own = client is None
     client = client or httpx.AsyncClient(follow_redirects=True)
     try:
@@ -519,8 +582,8 @@ def _resolve_gallery(item: Dict[str, Any]) -> List[str]:
 def _build_listing_url(item: Dict[str, Any]) -> str:
     rel = item.get("post_url") or item.get("share_deep_link") or ""
     if rel:
-        return rel if rel.startswith("http") else f"{BASE_URL}{rel}"
-    return f"{BASE_URL}/en/post/{item.get('id')}"
+        return rel if rel.startswith("http") else f"{base_url()}{rel}"
+    return f"{base_url()}/en/post/{item.get('id')}"
 
 
 def build_seller(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -557,7 +620,7 @@ def normalize_item(item: Dict[str, Any], fallback_title: str = "") -> Dict[str, 
         "title": item.get("title") or fallback_title,
         "description": item.get("masked_description"),
         "price": parse_price(item.get("price_amount")),
-        "currency": item.get("price_currency_iso") or CURRENCY,
+        "currency": item.get("price_currency_iso") or currency(),
         "postedDate": parse_posted_date(item.get("posted_at")).isoformat(),
         "insertedDate": item.get("inserted_date"),
         "expiresAt": item.get("expired_at"),
