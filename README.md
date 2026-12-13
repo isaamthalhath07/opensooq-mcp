@@ -275,7 +275,7 @@ Then point your client at that venv's interpreter (the *Legacy* config block in
 [Integrating](#integrating-with-an-mcp-client)). `requirements.txt`:
 
 ```
-mcp>=1.2.0
+mcp>=1.2.0,<2
 httpx>=0.27.0
 pydantic>=2.0.0
 ```
