@@ -2,13 +2,15 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = [
-#   "mcp>=1.2.0",
+#   "mcp>=1.2.0,<2",
 #   "httpx>=0.27.0",
 #   "pydantic>=2.0.0",
 # ]
 # ///
 """
-Comprehensive MCP server for OpenSooq (Kuwait classifieds).
+Comprehensive MCP server for OpenSooq classifieds.
+
+Each tool takes a `country` argument; OPENSOOQ_COUNTRY sets the default (kw).
 
 Wraps OpenSooq's private `serp/search/v2` API — the same handshake the web
 client uses (anonymous device registration + derived-key HS256 JWT signing) —
@@ -28,6 +30,7 @@ Run locally (stdio):   python server.py
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 import statistics
@@ -41,7 +44,40 @@ from mcp.server.fastmcp import FastMCP
 
 import opensooq_client as oc
 
-mcp = FastMCP("opensooq_mcp")
+mcp = FastMCP(
+    "opensooq_mcp",
+    instructions=(
+        "Searches OpenSooq classifieds. Every tool takes an optional `country` code "
+        f"({', '.join(oc.COUNTRIES)}); the default is '{oc.DEFAULT_COUNTRY}'. Prices are in "
+        "that country's currency. City names, category ids, listing ids and member ids "
+        "belong to one country, so pass the same `country` in follow-up calls."
+    ),
+)
+
+_COUNTRY_HELP = (
+    f"Country code: {', '.join(oc.COUNTRIES)}. Default '{oc.DEFAULT_COUNTRY}'. "
+    "Set it whenever the user means another country, and keep it in follow-up calls."
+)
+
+
+def _country_field() -> Any:
+    return Field(default=None, description=_COUNTRY_HELP, max_length=8,
+                 json_schema_extra={"enum": [*oc.COUNTRIES, None]})
+
+
+def _in_country(tool):
+    """Run a tool against the country named in its `params` or `country` argument."""
+    @functools.wraps(tool)
+    async def wrapper(*args, **kwargs):
+        params = kwargs.get("params", args[0] if args else None)
+        code = kwargs.get("country", getattr(params, "country", None))
+        try:
+            with oc.use_country(code):
+                return await tool(*args, **kwargs)
+        except ValueError as e:
+            return f"Error: {e}"
+    return wrapper
+
 
 
 # ---------------------------------------------------------------------------
@@ -69,36 +105,38 @@ def _sort_code(order: Optional[SortOrder]) -> Optional[str]:
     return oc.SORT_CODES[order.value] if order else None
 
 
-def _resolve_category(value: Optional[str]) -> Optional[int]:
+async def _resolve_category(value: Optional[str]) -> Optional[int]:
     """Resolve a category id or name (en/url, case-insensitive) to a cat1 id."""
     if value is None:
         return None
     value = value.strip()
     if value.isdigit():
         return int(value)
+    await oc.load_taxonomy()
     low = value.lower()
-    for cid, meta in oc.CATEGORIES.items():
+    for cid, meta in oc.categories().items():
         if low == meta["en"].lower() or low == meta["url"].lower() or low in meta["en"].lower():
             return cid
     raise ValueError(
         f"Unknown category '{value}'. Use opensooq_list_categories to see valid "
-        f"names/ids (e.g. 'Mobile - Tablet' or 5521)."
+        f"names/ids (e.g. 'Mobile - Tablet')."
     )
 
 
-def _resolve_city(value: Optional[str]) -> Optional[int]:
+async def _resolve_city(value: Optional[str]) -> Optional[int]:
     """Resolve a city id or name (case-insensitive) to a city id."""
     if value is None:
         return None
     value = value.strip()
     if value.isdigit():
         return int(value)
+    await oc.load_taxonomy()
     low = value.lower()
-    for cid, name in oc.CITIES.items():
+    for cid, name in oc.cities().items():
         if low == name.lower() or low in name.lower():
             return cid
     raise ValueError(
-        f"Unknown city '{value}'. Valid cities: {', '.join(oc.CITIES.values())}."
+        f"Unknown city '{value}'. Valid cities: {', '.join(oc.cities().values())}."
     )
 
 
@@ -281,6 +319,9 @@ def _format_listing_detail_md(item: Dict[str, Any], details: Optional[Dict[str, 
         for a in attrs:
             lines.append(f"- **{a['label']}**: {a['value']}")
 
+    if media["gallery"]:
+        lines += ["", "## Photos"] + [f"- {url}" for url in media["gallery"]]
+
     desc = (details or {}).get("full_description") or item.get("description")
     if desc:
         lines += ["", "## Description", desc.strip()]
@@ -303,6 +344,8 @@ def _render(payload: Dict[str, Any], fmt: ResponseFormat, md_title: str,
 class _QueryBase(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, validate_assignment=True, extra="forbid")
 
+    country: Optional[str] = _country_field()
+
     query: str = Field(..., description="English search term (e.g. 'iphone 15 pro').", min_length=1, max_length=200)
     query_ar: Optional[str] = Field(default=None, description="Optional Arabic term; overrides `query` for the API call (better recall).", max_length=200)
 
@@ -317,7 +360,7 @@ class _QueryBase(BaseModel):
 class SearchInput(_QueryBase):
     sort: SortOrder = Field(default=SortOrder.RELEVANT, description="Sort order: relevant, newest, cheapest, priciest.")
     category: Optional[str] = Field(default=None, description="Category name or id to scope to (see opensooq_list_categories).", max_length=60)
-    city: Optional[str] = Field(default=None, description="City name or id to scope to (e.g. 'Hawally', 50).", max_length=40)
+    city: Optional[str] = Field(default=None, description="City name or id to scope to (see opensooq_list_cities).", max_length=40)
     page: int = Field(default=1, description="1-indexed result page.", ge=1, le=50)
     limit: Optional[int] = Field(default=None, description="Cap listings returned from the page (1-50).", ge=1, le=50)
     min_price: Optional[float] = Field(default=None, description="Client-side: drop listings priced below this.", ge=0)
@@ -340,6 +383,8 @@ class LatestInput(_QueryBase):
 
 class BrowseCategoryInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, validate_assignment=True, extra="forbid")
+
+    country: Optional[str] = _country_field()
 
     category: str = Field(..., description="Category name or id to browse (see opensooq_list_categories).", min_length=1, max_length=60)
     query: Optional[str] = Field(default=None, description="Optional keyword to narrow within the category.", max_length=200)
@@ -377,6 +422,8 @@ class FindDealsInput(_QueryBase):
 class ComparePricesInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, validate_assignment=True, extra="forbid")
 
+    country: Optional[str] = _country_field()
+
     queries: List[str] = Field(..., description="2-5 search terms to compare price-wise.", min_length=2, max_length=5)
     pages: int = Field(default=2, description="Pages to scan per query (1-5).", ge=1, le=5)
 
@@ -389,6 +436,8 @@ class TopSellersInput(_QueryBase):
 
 class _IdModel(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, validate_assignment=True, extra="forbid")
+
+    country: Optional[str] = _country_field()
 
 
 class GetListingInput(_IdModel):
@@ -533,8 +582,9 @@ async def _relevance_gated_fetch(
 # ===========================================================================
 
 @mcp.tool(name="opensooq_search_listings", annotations={"title": "Search OpenSooq Listings", **_ANN})
+@_in_country
 async def opensooq_search_listings(params: SearchInput) -> str:
-    """Search live OpenSooq (Kuwait) classified listings with sorting and filters.
+    """Search live OpenSooq classified listings with sorting and filters.
 
     The primary discovery tool. Supports server-side sorting (relevant/newest/
     cheapest/priciest), category and city scoping, plus client-side refinements
@@ -554,20 +604,20 @@ async def opensooq_search_listings(params: SearchInput) -> str:
         is_verified, masked phone). On failure, a string starting "Error:".
 
     Examples:
-        - "Cheapest iPhone 15 Pro in Hawally from verified shops" ->
-          query="iphone 15 pro", sort="cheapest", city="Hawally", shops_only=True, verified_only=True
-        - "PS5 listings 80-120 KWD" -> query="ps5", min_price=80, max_price=120
+        - "Cheapest iPhone 15 Pro in one city from verified shops" ->
+          query="iphone 15 pro", sort="cheapest", city=<a city from opensooq_list_cities>, shops_only=True, verified_only=True
+        - "PS5 listings priced 80-120" -> query="ps5", min_price=80, max_price=120
 
     Note: OpenSooq's server-side price sort ranks its whole loose result set, so
     sorting a specific product by 'cheapest'/'priciest' would otherwise surface
-    unrelated 1-KWD junk while the real product sits pages deep. For those sorts
+    unrelated near-zero-price junk while the real product sits pages deep. For those sorts
     (and whenever strict_match=true) this tool instead scans several pages by
     relevance, keeps genuine matches, drops decoy/outlier prices, and sorts
     client-side — so 'cheapest <product>' returns the cheapest *real* one.
     """
     try:
-        cat_id = _resolve_category(params.category)
-        city_id = _resolve_city(params.city)
+        cat_id = await _resolve_category(params.category)
+        city_id = await _resolve_city(params.city)
         eff_query = _effective_query(params.query, params.query_ar)
         # Price sorts and strict_match can't trust OpenSooq's server-side ordering
         # of its fuzzy result set — fetch by relevance across pages and sort here.
@@ -631,6 +681,7 @@ async def opensooq_search_listings(params: SearchInput) -> str:
 
 
 @mcp.tool(name="opensooq_latest_listings", annotations={"title": "Newest OpenSooq Listings", **_ANN})
+@_in_country
 async def opensooq_latest_listings(params: LatestInput) -> str:
     """Get the most recently posted OpenSooq listings for a product.
 
@@ -646,12 +697,12 @@ async def opensooq_latest_listings(params: LatestInput) -> str:
 
     Examples:
         - "Newest iPhone 15 listings" -> query="iphone 15"
-        - "Latest cars posted in Kuwait City" -> query="", category="Autos", city="Kuwait City"  # note: query required, use a term
+        - "Latest cars posted in one city" -> query="", category="Autos", city=<city name>  # note: query required, use a term
     """
     try:
         listings, _ = await oc.search_page(
             _effective_query(params.query, params.query_ar), page=1,
-            cat_id=_resolve_category(params.category), city_id=_resolve_city(params.city),
+            cat_id=await _resolve_category(params.category), city_id=await _resolve_city(params.city),
             sort=oc.SORT_CODES["newest"],
         )
         listings = listings[: params.limit]
@@ -664,6 +715,7 @@ async def opensooq_latest_listings(params: LatestInput) -> str:
 
 
 @mcp.tool(name="opensooq_category_breakdown", annotations={"title": "OpenSooq Category Breakdown", **_ANN})
+@_in_country
 async def opensooq_category_breakdown(params: CategoryBreakdownInput) -> str:
     """Show which categories a search term appears in, with listing counts.
 
@@ -698,12 +750,13 @@ async def opensooq_category_breakdown(params: CategoryBreakdownInput) -> str:
 # ===========================================================================
 
 @mcp.tool(name="opensooq_get_listing", annotations={"title": "Get OpenSooq Listing Detail", **_ANN})
+@_in_country
 async def opensooq_get_listing(params: GetListingInput) -> str:
     """Fetch one listing by id, with full description, attributes, and seller profile.
 
     Retrieves the listing via OpenSooq's `post_ids` lookup (clean API), then —
     when `include_details` is set — scrapes the listing page for the extras the
-    search payload omits: the **full untruncated description** (often containing
+    search payload omits: **every photo**, the **full untruncated description** (often containing
     specs like storage/battery%), **attribute rows** (location, sub-category,
     post date), and a **rich seller profile** (member-since date, response time,
     total listing count, profile picture, seller page link). The page scrape is
@@ -734,6 +787,10 @@ async def opensooq_get_listing(params: GetListingInput) -> str:
         details: Dict[str, Any] = {}
         if params.include_details:
             details = await oc.fetch_listing_page_details(item["url"])
+        images = details.pop("images", None)
+        if images:
+            item["media"]["gallery"] = images
+            item["media"]["imageUrl"] = images[0]
         if params.response_format == ResponseFormat.JSON:
             return json.dumps({"listing": item, "details": details}, indent=2, ensure_ascii=False)
         return _format_listing_detail_md(item, details)
@@ -746,8 +803,11 @@ async def opensooq_get_listing(params: GetListingInput) -> str:
 # ===========================================================================
 
 @mcp.tool(name="opensooq_list_categories", annotations={"title": "List OpenSooq Categories", **_ANN})
-async def opensooq_list_categories() -> str:
+@_in_country
+async def opensooq_list_categories(country: Optional[str] = _country_field()) -> str:
     """List OpenSooq's top-level categories (id, English/Arabic name, url slug).
+
+    `country` is a country code such as kw, jo or sa.
 
     Reference tool — use the returned id or name with `category` parameters on
     other tools (search, browse, deals, etc.).
@@ -755,23 +815,35 @@ async def opensooq_list_categories() -> str:
     Returns:
         str: JSON `{count, categories:[{id, name_en, name_ar, url_name}]}`.
     """
-    cats = [{"id": cid, "name_en": m["en"], "name_ar": m["ar"], "url_name": m["url"]}
-            for cid, m in oc.CATEGORIES.items()]
-    return json.dumps({"count": len(cats), "categories": cats}, indent=2, ensure_ascii=False)
+    try:
+        await oc.load_taxonomy()
+        cats = [{"id": cid, "name_en": m["en"], "name_ar": m["ar"], "url_name": m["url"]}
+                for cid, m in oc.categories().items()]
+        return json.dumps({"count": len(cats), "categories": cats}, indent=2, ensure_ascii=False)
+    except Exception as e:  # noqa: BLE001
+        return _handle_error(e)
 
 
 @mcp.tool(name="opensooq_list_cities", annotations={"title": "List OpenSooq Cities", **_ANN})
-async def opensooq_list_cities() -> str:
-    """List the Kuwait cities/governorates usable as `city` filters.
+@_in_country
+async def opensooq_list_cities(country: Optional[str] = _country_field()) -> str:
+    """List one country's cities usable as `city` filters.
+
+    `country` is a country code such as kw, jo or sa.
 
     Returns:
         str: JSON `{count, cities:[{id, name}]}`.
     """
-    cities = [{"id": cid, "name": name} for cid, name in oc.CITIES.items()]
-    return json.dumps({"count": len(cities), "cities": cities}, indent=2, ensure_ascii=False)
+    try:
+        await oc.load_taxonomy()
+        cities = [{"id": cid, "name": name} for cid, name in oc.cities().items()]
+        return json.dumps({"count": len(cities), "cities": cities}, indent=2, ensure_ascii=False)
+    except Exception as e:  # noqa: BLE001
+        return _handle_error(e)
 
 
 @mcp.tool(name="opensooq_browse_category", annotations={"title": "Browse OpenSooq Category", **_ANN})
+@_in_country
 async def opensooq_browse_category(params: BrowseCategoryInput) -> str:
     """Browse listings within a specific category, optionally narrowed by keyword/city.
 
@@ -788,17 +860,18 @@ async def opensooq_browse_category(params: BrowseCategoryInput) -> str:
 
     Examples:
         - "Browse the cheapest gaming listings" -> category="Gaming & Toys", sort="cheapest"
-        - "Laptops in Hawally" -> category="Computers & Laptops", city="Hawally"
+        - "Laptops in one city" -> category="Computers & Laptops", city=<city name>
     """
     try:
-        cat_id = _resolve_category(params.category)
+        await oc.load_taxonomy()
+        cat_id = await _resolve_category(params.category)
         listings, meta = await oc.search_page(
             params.query or "", page=params.page, cat_id=cat_id,
-            city_id=_resolve_city(params.city), sort=_sort_code(params.sort),
+            city_id=await _resolve_city(params.city), sort=_sort_code(params.sort),
         )
         if params.limit is not None:
             listings = listings[: params.limit]
-        cat_name = oc.CATEGORIES.get(cat_id, {}).get("en", str(cat_id))
+        cat_name = oc.categories().get(cat_id, {}).get("en", str(cat_id))
         if not listings:
             return f"No listings found in category '{cat_name}'."
         payload = {
@@ -815,6 +888,7 @@ async def opensooq_browse_category(params: BrowseCategoryInput) -> str:
 # ===========================================================================
 
 @mcp.tool(name="opensooq_market_summary", annotations={"title": "OpenSooq Price Summary", **_ANN})
+@_in_country
 async def opensooq_market_summary(params: MarketSummaryInput) -> str:
     """Compute price statistics for a product across multiple pages of listings.
 
@@ -838,7 +912,7 @@ async def opensooq_market_summary(params: MarketSummaryInput) -> str:
     try:
         eff = _effective_query(params.query, params.query_ar)
         listings = await oc.search_multi_page(
-            eff, pages=params.pages, cat_id=_resolve_category(params.category),
+            eff, pages=params.pages, cat_id=await _resolve_category(params.category),
         )
         if not listings:
             return f"No OpenSooq listings found for '{eff}'."
@@ -869,6 +943,7 @@ async def opensooq_market_summary(params: MarketSummaryInput) -> str:
 
 
 @mcp.tool(name="opensooq_price_distribution", annotations={"title": "OpenSooq Price Distribution", **_ANN})
+@_in_country
 async def opensooq_price_distribution(params: PriceDistributionInput) -> str:
     """Build a price histogram for a product to reveal how listings are distributed.
 
@@ -888,7 +963,7 @@ async def opensooq_price_distribution(params: PriceDistributionInput) -> str:
     try:
         eff = _effective_query(params.query, params.query_ar)
         listings = await oc.search_multi_page(
-            eff, pages=params.pages, cat_id=_resolve_category(params.category),
+            eff, pages=params.pages, cat_id=await _resolve_category(params.category),
         )
         comparable, _, excluded = _comparable_listings(_relevant_listings(eff, listings))
         prices = sorted(l["price"] for l in comparable)
@@ -913,6 +988,7 @@ async def opensooq_price_distribution(params: PriceDistributionInput) -> str:
 
 
 @mcp.tool(name="opensooq_find_deals", annotations={"title": "Find OpenSooq Deals", **_ANN})
+@_in_country
 async def opensooq_find_deals(params: FindDealsInput) -> str:
     """Find heavily discounted listings priced well below the market median.
 
@@ -935,7 +1011,7 @@ async def opensooq_find_deals(params: FindDealsInput) -> str:
     try:
         eff = _effective_query(params.query, params.query_ar)
         listings = await oc.search_multi_page(
-            eff, pages=params.pages, cat_id=_resolve_category(params.category),
+            eff, pages=params.pages, cat_id=await _resolve_category(params.category),
         )
         # Keep only query-relevant listings within a sane price band of the median,
         # so accessories/troll prices can't masquerade as "99% off" deals.
@@ -971,6 +1047,7 @@ async def opensooq_find_deals(params: FindDealsInput) -> str:
 
 
 @mcp.tool(name="opensooq_compare_prices", annotations={"title": "Compare OpenSooq Prices", **_ANN})
+@_in_country
 async def opensooq_compare_prices(params: ComparePricesInput) -> str:
     """Compare median/average prices across several products or variants side by side.
 
@@ -1013,6 +1090,7 @@ async def opensooq_compare_prices(params: ComparePricesInput) -> str:
 # ===========================================================================
 
 @mcp.tool(name="opensooq_top_sellers", annotations={"title": "Top OpenSooq Sellers", **_ANN})
+@_in_country
 async def opensooq_top_sellers(params: TopSellersInput) -> str:
     """Rank the sellers behind a product's listings by volume and reputation.
 
@@ -1035,7 +1113,7 @@ async def opensooq_top_sellers(params: TopSellersInput) -> str:
     try:
         eff = _effective_query(params.query, params.query_ar)
         listings = await oc.search_multi_page(
-            eff, pages=params.pages, cat_id=_resolve_category(params.category),
+            eff, pages=params.pages, cat_id=await _resolve_category(params.category),
         )
         if not listings:
             return f"No OpenSooq listings found for '{eff}'."
@@ -1052,6 +1130,7 @@ async def opensooq_top_sellers(params: TopSellersInput) -> str:
 
 
 @mcp.tool(name="opensooq_seller_listings", annotations={"title": "Get OpenSooq Seller's Listings", **_ANN})
+@_in_country
 async def opensooq_seller_listings(params: SellerListingsInput) -> str:
     """List a specific seller's entire inventory, by member_id, with pagination.
 
@@ -1099,6 +1178,7 @@ async def opensooq_seller_listings(params: SellerListingsInput) -> str:
 
 
 @mcp.tool(name="opensooq_seller_profile", annotations={"title": "OpenSooq Seller Profile", **_ANN})
+@_in_country
 async def opensooq_seller_profile(params: SellerProfileInput) -> str:
     """Build a full reputation + inventory profile for a seller by member_id.
 
@@ -1176,6 +1256,7 @@ async def opensooq_seller_profile(params: SellerProfileInput) -> str:
 
 
 @mcp.tool(name="opensooq_find_trusted_sellers", annotations={"title": "Find Trusted OpenSooq Sellers", **_ANN})
+@_in_country
 async def opensooq_find_trusted_sellers(params: TrustedSellersInput) -> str:
     """Surface verified / highly-rated sellers for a product (reduce scam risk).
 
@@ -1199,7 +1280,7 @@ async def opensooq_find_trusted_sellers(params: TrustedSellersInput) -> str:
     try:
         eff = _effective_query(params.query, params.query_ar)
         listings = await oc.search_multi_page(
-            eff, pages=params.pages, cat_id=_resolve_category(params.category),
+            eff, pages=params.pages, cat_id=await _resolve_category(params.category),
         )
         if not listings:
             return f"No OpenSooq listings found for '{eff}'."

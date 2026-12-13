@@ -20,6 +20,7 @@ config); see [Quick start](#quick-start).
 ## Table of contents
 
 - [Features at a glance](#features-at-a-glance)
+- [Choosing a country](#choosing-a-country)
 - [Quick start](#quick-start)
 - [Integrating with an MCP client](#integrating-with-an-mcp-client)
   - [Claude Desktop](#claude-desktop)
@@ -85,6 +86,23 @@ The difference in one line: **stale, generic, global guesses → live, specific,
 Kuwait-current listings, prices, sellers, and scam-filtering.**
 
 ---
+
+## Choosing a country
+
+One server covers every OpenSooq country. Each tool takes an optional `country`
+argument, so you can just ask, for example *"compare iPhone 15 prices in Jordan
+and Saudi Arabia"*. These 20 codes are supported:
+
+`ae` `bh` `dz` `eg` `iq` `jo` `kw` `lb` `ly` `ma` `mr` `om` `ps` `qa` `sa` `sd` `sy` `tn` `tr` `ye`
+
+Prices are in the country's currency. City names, category ids, listing ids and
+member ids belong to one country.
+
+The default is `kw`. To change it, set `OPENSOOQ_COUNTRY`, for example
+`-e OPENSOOQ_COUNTRY=jo` when registering the server. The price watcher takes
+`--country`.
+
+The examples and sample results in this README are from Kuwait.
 
 ## Quick start
 
@@ -275,7 +293,7 @@ Then point your client at that venv's interpreter (the *Legacy* config block in
 [Integrating](#integrating-with-an-mcp-client)). `requirements.txt`:
 
 ```
-mcp>=1.2.0
+mcp>=1.2.0,<2
 httpx>=0.27.0
 pydantic>=2.0.0
 ```
@@ -411,7 +429,7 @@ return far more results (e.g. Rolex: 36 → 1358). Most tools take
 | Tool | Key parameters | Returns |
 |------|----------------|---------|
 | **`opensooq_list_categories`** | *(none)* | The top-level category taxonomy (id, EN/AR name, url slug). |
-| **`opensooq_list_cities`** | *(none)* | The Kuwait cities/governorates usable as `city`. |
+| **`opensooq_list_cities`** | *(none)* | The selected country's cities, usable as `city`. |
 | **`opensooq_browse_category`** | `category` (required), `query`, `city`, `sort`, `page`, `limit` | Category-first browsing, optionally narrowed. |
 
 ### Pricing & deals
