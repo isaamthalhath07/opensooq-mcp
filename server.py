@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = [
-#   "mcp>=1.2.0",
+#   "mcp>=1.2.0,<2",
 #   "httpx>=0.27.0",
 #   "pydantic>=2.0.0",
 # ]
