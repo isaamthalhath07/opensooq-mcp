@@ -42,8 +42,7 @@ import httpx
 # Constants
 # ---------------------------------------------------------------------------
 
-IMAGE_HOST = "https://opensooq-images.os-cdn.com"
-IMAGE_CDN = f"{IMAGE_HOST}/previews/640x480"
+IMAGE_HOST = "https://opensooq-imagesv2.os-cdn.com"
 IMAGE_SIZE = "640x480"
 
 USER_AGENT = (
@@ -441,6 +440,22 @@ def _extract_attributes(big: str) -> List[Dict[str, str]]:
     return out
 
 
+def _extract_images(big: str) -> List[str]:
+    """Every photo of the listing; the search payload carries only the first few."""
+    for m in re.finditer(r'"gallery":(?=\{)', big):
+        try:
+            gallery, _ = json.JSONDecoder().raw_decode(big, m.end())
+        except ValueError:
+            continue
+        urls = [
+            image_url(e["uri"], "1024x0") for e in gallery.get("media") or []
+            if e.get("uri") and str(e.get("mimeType", "")).startswith("image/")
+        ]
+        if urls:
+            return urls
+    return []
+
+
 def _extract_seller_profile(big: str) -> Optional[Dict[str, Any]]:
     """The rich seller object embedded on the listing page (more than search)."""
     m = _MEMBER_RE.search(big)
@@ -471,7 +486,7 @@ async def fetch_listing_page_details(
 ) -> Dict[str, Any]:
     """Scrape the SSR listing page for extras the search payload lacks.
 
-    Returns `{full_description, attributes, seller_profile}` (any of which may be
+    Returns `{full_description, attributes, seller_profile, images}` (any of which may be
     None/empty). Never raises — returns {} on any network/parse failure so the
     caller can fall back to the API-level listing data.
     """
@@ -492,6 +507,7 @@ async def fetch_listing_page_details(
             "full_description": _extract_full_description(big),
             "attributes": _extract_attributes(big),
             "seller_profile": _extract_seller_profile(big),
+            "images": _extract_images(big),
         }
     except Exception:
         return {}
@@ -557,21 +573,27 @@ def parse_posted_date(posted_at: Any) -> datetime:
     return now
 
 
+def image_url(path: str, size: str = IMAGE_SIZE) -> str:
+    """CDN link for an image path or uri, e.g. 'aa/bb/x.jpg'.
+
+    The search API gives gallery paths with the extension doubled
+    ('/previews/{size}/aa/bb/x.jpg.jpg'), which the CDN rejects. It serves the
+    single-extension name with '.webp' appended.
+    """
+    if path.startswith("http"):
+        return path
+    uri = path.split("{size}/")[-1].lstrip("/")
+    uri = re.sub(r"(\.\w+)\.\w+$", r"\1", uri)
+    return f"{IMAGE_HOST}/previews/{size}/{uri}.webp"
+
+
 def _build_image_url(item: Dict[str, Any]) -> Optional[str]:
-    if item.get("image_uri"):
-        return f"{IMAGE_CDN}/{item['image_uri']}.webp"
-    raw = item.get("image") or item.get("thumb")
-    if isinstance(raw, str):
-        return raw if raw.startswith("http") else f"{IMAGE_CDN}/{raw}.webp"
-    return None
+    raw = item.get("image_uri") or item.get("image") or item.get("thumb")
+    return image_url(raw) if isinstance(raw, str) and raw else None
 
 
 def _resolve_gallery(item: Dict[str, Any]) -> List[str]:
-    urls: List[str] = []
-    for path in item.get("images") or []:
-        if isinstance(path, str) and path:
-            urls.append(path if path.startswith("http")
-                        else f"{IMAGE_HOST}{path.replace('{size}', IMAGE_SIZE)}")
+    urls = [image_url(p) for p in item.get("images") or [] if isinstance(p, str) and p]
     if not urls:
         primary = _build_image_url(item)
         if primary:

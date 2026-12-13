@@ -319,6 +319,9 @@ def _format_listing_detail_md(item: Dict[str, Any], details: Optional[Dict[str, 
         for a in attrs:
             lines.append(f"- **{a['label']}**: {a['value']}")
 
+    if media["gallery"]:
+        lines += ["", "## Photos"] + [f"- {url}" for url in media["gallery"]]
+
     desc = (details or {}).get("full_description") or item.get("description")
     if desc:
         lines += ["", "## Description", desc.strip()]
@@ -753,7 +756,7 @@ async def opensooq_get_listing(params: GetListingInput) -> str:
 
     Retrieves the listing via OpenSooq's `post_ids` lookup (clean API), then —
     when `include_details` is set — scrapes the listing page for the extras the
-    search payload omits: the **full untruncated description** (often containing
+    search payload omits: **every photo**, the **full untruncated description** (often containing
     specs like storage/battery%), **attribute rows** (location, sub-category,
     post date), and a **rich seller profile** (member-since date, response time,
     total listing count, profile picture, seller page link). The page scrape is
@@ -784,6 +787,10 @@ async def opensooq_get_listing(params: GetListingInput) -> str:
         details: Dict[str, Any] = {}
         if params.include_details:
             details = await oc.fetch_listing_page_details(item["url"])
+        images = details.pop("images", None)
+        if images:
+            item["media"]["gallery"] = images
+            item["media"]["imageUrl"] = images[0]
         if params.response_format == ResponseFormat.JSON:
             return json.dumps({"listing": item, "details": details}, indent=2, ensure_ascii=False)
         return _format_listing_detail_md(item, details)
